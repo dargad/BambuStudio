@@ -4,7 +4,11 @@ name: Snap
 # chosen from the upstream GitHub releases:
 #  * master is fast-forwarded to upstream/master
 #  * snap (the packaging commits) is rebased on top of it
-#  * the rebased snap branch (upstream git HEAD) is built and released to edge
+#  * the rebased snap branch (upstream git HEAD plus the packaging commits) is
+#    built and released to edge whenever its tip is not the commit last
+#    released there, so packaging changes and failed edge builds are picked up
+#    too. The snap-edge branch records that commit; it is moved only after a
+#    successful upload.
 #  * the newest published release is built once, with the packaging commits
 #    replayed on top of its tag, and released to stable
 #  * the newest pre-release is built once the same way and released to beta
@@ -17,7 +21,8 @@ name: Snap
 #  SYNC_TOKEN                   PAT with contents + workflows write access to
 #                               this repo (GITHUB_TOKEN may not push commits
 #                               touching .github/workflows, which both upstream
-#                               and the rebased snap branch do)
+#                               and the rebased snap branch do; it also moves
+#                               snap-edge)
 #  SNAPCRAFT_STORE_CREDENTIALS  output of `snapcraft export-login`
 #
 # Scheduled workflows only run from the default branch, so this file must
@@ -29,7 +34,7 @@ on:
   workflow_dispatch:
     inputs:
       force-edge:
-        description: Build and release to edge even if nothing changed
+        description: Build and release git HEAD to edge even if already released there
         type: boolean
         default: false
       force-stable:
@@ -50,6 +55,7 @@ env:
   UPSTREAM: https://github.com/bambulab/BambuStudio.git
   UPSTREAM_BRANCH: master
   SNAP_BRANCH: snap
+  EDGE_MARKER: snap-edge
 
 jobs:
   sync:
@@ -80,10 +86,8 @@ jobs:
           new=$(git rev-parse HEAD)
           if [ "$old" != "$new" ]; then
             git push --force-with-lease="$SNAP_BRANCH:$old" origin "HEAD:refs/heads/$SNAP_BRANCH"
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=false" >> "$GITHUB_OUTPUT"
           fi
+          echo "head=$new" >> "$GITHUB_OUTPUT"
 
       # A release that cannot be prepared is reported by the last step, after
       # the edge target has been added to the build list
@@ -171,15 +175,21 @@ jobs:
       - name: Build target list
         id: targets
         env:
-          EDGE: ${{ steps.rebase.outputs.changed == 'true' || inputs.force-edge }}
+          SNAP_HEAD: ${{ steps.rebase.outputs.head }}
+          FORCE_EDGE: ${{ inputs.force-edge }}
           RELEASES: ${{ steps.releases.outputs.targets }}
         run: |
           targets='[]'
-          if [ "$EDGE" = true ]; then
+          released=$(git ls-remote origin "refs/heads/$EDGE_MARKER" | cut -f1)
+          if [ "$FORCE_EDGE" = true ] || [ "$released" != "$SNAP_HEAD" ]; then
             base=$(git show "upstream/$UPSTREAM_BRANCH:version.inc" | sed -n 's/^set(SLIC3R_VERSION "\(.*\)")/\1/p')
             version="$base+git$(git rev-parse --short=8 "upstream/$UPSTREAM_BRANCH")"
-            targets=$(jq -c --arg r "$SNAP_BRANCH" --arg v "$version" \
+            echo "Releasing $SNAP_HEAD (version $version) to edge, last released: ${released:-none}"
+            # The commit, not the branch, so the build matches what was decided here
+            targets=$(jq -c --arg r "$SNAP_HEAD" --arg v "$version" \
               '. + [{channel: "edge", ref: $r, version: $v}]' <<< "$targets")
+          else
+            echo "$SNAP_HEAD already released to edge"
           fi
           targets=$(jq -c --argjson releases "${RELEASES:-[]}" '. + $releases' <<< "$targets")
           echo "targets=$targets" | tee -a "$GITHUB_OUTPUT"
@@ -226,3 +236,18 @@ jobs:
         with:
           snap: ${{ steps.build.outputs.snap }}
           release: ${{ matrix.target.channel }}
+
+      # Uses SYNC_TOKEN, as GITHUB_TOKEN may not point a branch at commits that
+      # touch .github/workflows
+      - name: Record the commit released to edge
+        if: matrix.target.channel == 'edge'
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          sha=$(git rev-parse HEAD)
+          if ! gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/heads/$EDGE_MARKER" \
+              -f sha="$sha" -F force=true >/dev/null; then
+            gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="refs/heads/$EDGE_MARKER" -f sha="$sha" >/dev/null
+          fi
+          echo "$EDGE_MARKER now points at $sha"
